@@ -57,7 +57,7 @@ Search queries and the number of videos per run are set in `main()` inside `Main
 | `GEMINI_API_KEY` | Google Gemini API key |
 | `INSTAGRAM_FACEBOOK_ACCESS_TOKEN` | Long-lived Instagram Graph API token |
 | `INSTAGRAM_USERID` | Instagram Business account ID |
-| `LURKAPI` | Apify API token for the video download actor |
+| `APIFY_API_TOKEN` | Apify API token for the video download actor |
 | `SHEET_ID` | ID of the Google Sheet used as the posting log |
 | `SHEET_TAB` | Sheet tab name (default `Sheet1`) |
 | `GOOGLE_SERVICE_ACCOUNT_JSON` | Service-account JSON with access to that sheet |

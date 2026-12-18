@@ -1,7 +1,6 @@
 import html
 import json
 import logging
-import math
 import os
 import random
 import re
@@ -254,18 +253,20 @@ class ContentGenerator:
         else:
             logger.warning("⚠️ YOUTUBE_DATA_V3_API not found")
 
-        # Apify token for the LurkAPI YouTube downloader actor
-        self.lurkapi_token = os.getenv("LURKAPI")
-        if self.lurkapi_token:
-            self.lurkapi_token = self.lurkapi_token.strip().strip('"').strip("'")
+        # Apify API token, used for the utils YouTube downloader actor.
+        self.apify_token = os.getenv("APIFY_API_TOKEN")
+        if self.apify_token:
+            self.apify_token = self.apify_token.strip().strip('"').strip("'")
         else:
-            logger.warning("⚠️ LURKAPI not found")
-        self.lurkapi_endpoint = (
-            "https://api.apify.com/v2/actors/lurkapi~youtube-video-downloader/"
+            logger.warning("⚠️ APIFY_API_TOKEN not found")
+        self.apify_endpoint = (
+            "https://api.apify.com/v2/acts/utils~youtube-video-downloader/"
             "run-sync-get-dataset-items"
         )
-        # Actor is billed per minute of video by quality tier (best/1080p/720p/480p/360p)
-        self.lurkapi_quality = "1080p"
+        # utils quality tiers: best | high (<=1080p) | medium (<=720p) | low (<=480p).
+        # medium is $0.015 per started minute, so 6 shorts/day (~180/month) cost
+        # about $2.70, well inside the Apify Free plan's $5/month.
+        self.apify_quality = "medium"
 
         self.gemini_api_key = os.getenv("GEMINI_API_KEY")
         if self.gemini_api_key:
@@ -1053,60 +1054,61 @@ If you are the rightful owner of any content used and have any concerns, please 
             return "", "", ""
     
     def _download_video_bytes(self, url: str) -> Optional[bytes]:
-        """Download a YouTube video via the LurkAPI Apify actor and return its bytes.
+        """Download a YouTube video via the utils Apify actor and return its bytes.
 
-        The actor (lurkapi~youtube-video-downloader) is run synchronously: the
+        The actor (utils~youtube-video-downloader) is run synchronously: the
         request blocks until the run finishes and returns its dataset items.
-        Each item carries a videoFileUrl pointing at the file in Apify's
-        key-value store, which is then fetched into memory. The download itself
+        Each item names the stored file and links to the run's key-value store;
+        the file record is then fetched from that store into memory. The download itself
         happens on Apify's side, so YouTube's bot-blocking of datacenter IPs
         (e.g. GitHub Actions runners) no longer applies here.
         """
-        if not self.lurkapi_token:
-            self._log_substep("LURKAPI token not found in cred/.env", "❌")
+        if not self.apify_token:
+            self._log_substep("APIFY_API_TOKEN not found in cred/.env", "❌")
             return None
 
         # The token goes in the Authorization header rather than the ?token=
         # query string so it can't leak into logged URLs or error messages.
-        headers = {"Authorization": f"Bearer {self.lurkapi_token}"}
-        payload = {
-            "videoUrls": [url],
-            "quality": self.lurkapi_quality,
-            "format": "mp4",
-            "includeSubtitles": False,
-            "maxVideosPerUrl": 1,
-            "proxyConfiguration": {"useApifyProxy": True, "apifyProxyGroups": []},
-        }
+        headers = {"Authorization": f"Bearer {self.apify_token}"}
+        payload = {"videos": [{"url": url}], "videoQuality": self.apify_quality}
+        # The actor only bills once per video ($0.015 for a short at 720p) but
+        # refuses runs whose charge ceiling is below $3, so the ceiling is $3.
+        params = {"maxTotalChargeUsd": 3, "timeout": 300}
 
         try:
             # Apify caps synchronous runs at 300s, so allow a little longer.
             response = requests.post(
-                self.lurkapi_endpoint, headers=headers, json=payload, timeout=330
+                self.apify_endpoint, headers=headers, params=params, json=payload, timeout=330
             )
             if response.status_code not in (200, 201):
                 self._log_substep(
-                    f"LurkAPI run failed ({response.status_code}): {response.text[:300]}", "❌"
+                    f"Apify download run failed ({response.status_code}): {response.text[:300]}", "❌"
                 )
                 return None
 
             items = response.json()
             if not items:
-                self._log_substep("LurkAPI returned no items", "❌")
+                self._log_substep("Apify downloader returned no items", "❌")
                 return None
 
             item = items[0]
-            file_url = item.get("videoFileUrl")
-            if item.get("error") or not file_url:
+            # downloadUrl is a console link ending in the key-value store id;
+            # the video itself is the record named by filename in that store.
+            store_id = (item.get("downloadUrl") or "").rstrip("/").rsplit("/", 1)[-1]
+            filename = item.get("filename")
+            if str(item.get("ok")).lower() != "true" or not store_id or not filename:
                 self._log_substep(
-                    f"LurkAPI could not download the video: "
-                    f"{item.get('error') or item.get('status') or 'no videoFileUrl'}",
+                    f"Apify downloader could not download the video: "
+                    f"{item.get('error') or item.get('message') or 'no stored file'}",
                     "❌",
                 )
                 return None
 
-            # Only send the Apify token to Apify's own hosts.
-            file_headers = headers if file_url.startswith("https://api.apify.com/") else {}
-            file_response = requests.get(file_url, headers=file_headers, timeout=300)
+            file_url = (
+                f"https://api.apify.com/v2/key-value-stores/{store_id}/records/"
+                f"{requests.utils.quote(filename)}"
+            )
+            file_response = requests.get(file_url, headers=headers, timeout=300)
             if file_response.status_code != 200:
                 self._log_substep(
                     f"Fetching video file failed ({file_response.status_code})", "❌"
@@ -1121,12 +1123,12 @@ If you are the rightful owner of any content used and have any concerns, please 
             return video_bytes
 
         except Exception as e:
-            self._log_substep(f"LurkAPI download failed: {e}", "❌")
+            self._log_substep(f"Apify download failed: {e}", "❌")
             return None
 
     def download_video(self, url: str) -> bool:
         """
-        Download a single video into memory via the LurkAPI Apify actor and publish it to Instagram Reels.
+        Download a single video into memory via the utils Apify actor and publish it to Instagram Reels.
         
         Args:
             url: YouTube video URL
@@ -1204,8 +1206,9 @@ If you are the rightful owner of any content used and have any concerns, please 
             return False
 
     
-    # LurkAPI price per (rounded-up) minute of video, by quality tier
-    LURKAPI_RATES = {"best": 0.020, "1080p": 0.012, "720p": 0.008, "480p": 0.006, "360p": 0.004}
+    # utils downloader price at 720p ("medium"): $0.015 per started minute,
+    # so one charge per short (all videos are <= 50s)
+    DOWNLOAD_PRICE_USD = 0.015
 
     def _build_run_email(self, fatal_error: Optional[str] = None) -> tuple[str, str, str]:
         """Build the run summary email. Returns (subject, plain_text, html_body)."""
@@ -1325,11 +1328,10 @@ If you are the rightful owner of any content used and have any concerns, please 
                 f'<b>{len(errors)} error{"s" if len(errors) != 1 else ""}</b>{shown}{more}</div></td></tr>'
             )
 
-        # Estimated LurkAPI cost: billed per started minute of each downloaded video
-        rate = self.LURKAPI_RATES.get(self.lurkapi_quality, 0)
+        # Estimated download cost: flat price per downloaded video
+        rate = self.DOWNLOAD_PRICE_USD
         downloaded = [v for v in self.video_log if v["downloaded"]]
-        minutes = sum(max(1, math.ceil(v["duration"] / 60)) for v in downloaded)
-        cost = minutes * rate
+        cost = len(downloaded) * rate
 
         run_url = ""
         if os.getenv("GITHUB_RUN_ID") and os.getenv("GITHUB_REPOSITORY"):
@@ -1356,7 +1358,7 @@ If you are the rightful owner of any content used and have any concerns, please 
 <tr><td style="padding:0 24px;"><table width="100%" cellpadding="0" cellspacing="0">{filter_rows}</table></td></tr>
 {errors_section}
 <tr><td style="padding:14px 24px 20px;"><table width="100%" cellpadding="0" cellspacing="0" style="background:#f9fafb;border-radius:8px;"><tr>
-<td style="padding:12px 14px;font-size:13px;color:#4b5563;">Estimated LurkAPI cost this run<br><b style="color:#111827;font-size:15px;">${cost:.3f}</b> <span style="font-size:12px;">({len(downloaded)} videos, {minutes} billed min × ${rate:.3f} at {esc(self.lurkapi_quality)})</span></td>
+<td style="padding:12px 14px;font-size:13px;color:#4b5563;">Estimated download cost this run<br><b style="color:#111827;font-size:15px;">${cost:.3f}</b> <span style="font-size:12px;">({len(downloaded)} videos × ${rate:.3f}, Apify utils at 720p)</span></td>
 {run_button}
 </tr></table></td></tr>
 <tr><td style="padding:14px 24px;background:#f9fafb;font-size:12px;color:#9ca3af;">Sent automatically by Main.py</td></tr>
