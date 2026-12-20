@@ -40,8 +40,8 @@ flowchart LR
 ## Run it yourself
 
 ```bash
-git clone https://github.com/varunpetekar/ultimate-content-automation.git
-cd ultimate-content-automation
+git clone https://github.com/varunpetekar/whytrending9_content_generation.git
+cd whytrending9_content_generation
 pip install -r requirements.txt
 cp .env.example cred/.env   # then fill in your keys
 python Main.py
